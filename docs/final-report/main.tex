@@ -1,0 +1,261 @@
+\documentclass[11pt]{article}
+
+% Change "review" to "final" to generate the final (sometimes called camera-ready) version.
+% Change to "preprint" to generate a non-anonymous version with page numbers.
+\usepackage[]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+
+% For proper rendering and hyphenation of words containing Latin characters (including in bib files)
+\usepackage[T1]{fontenc}
+% For Vietnamese characters
+% \usepackage[T5]{fontenc}
+% See https://www.latex-project.org/help/documentation/encguide.pdf for other character sets
+
+% This assumes your files are encoded as UTF8
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+
+\title{Group 77 Final Report:\\Predicting NFL Defensive Coverage Before the Snap}
+
+\author{Justin Kwinecki, Zayed Umer, William Pol \\
+  \texttt{\{kwineckj,umerz,polw\}@mcmaster.ca} }
+
+\begin{document}
+\maketitle
+
+\section{Introduction}
+
+Before the snap, defenses disguise their coverage by showing one alignment and playing another, so a quarterback or coordinator cannot reliably read the coverage from the formation alone. We predict a play's defensive coverage scheme using only information available before the snap: the positions of all 22 players and the game situation. We then ask which pre-snap features separate the coverages, and how far the models can get from a single snapshot. An accurate pre-snap predictor shows how much information a defense gives away, and gives offenses a quantitative basis for game preparation.
+
+Previous work approaches this problem from several directions, and each differs from ours in the target or the input. \citet{michels2026integrating} predict only Man versus Zone, using elastic-net logistic regression and gradient-boosted trees, with hidden-Markov-model features built from pre-snap motion. The NFL Next Gen Stats model \citep{song2023identifying} classifies eight coverages with an ensemble of CNN-attention networks over the whole play. \citet{dutta2020unsupervised} cluster defensive backs without labels, using Gaussian mixtures to separate man from zone. \citet{song2026decoding} use factorized-attention transformers to predict each defender's assignment frame by frame. These works use motion or post-snap tracking, which a single pre-snap snapshot does not contain. Their results are also not directly comparable to ours, because the targets differ (two classes, eight classes, no labels, or per-defender assignments), and mapping PFF's 12 classes onto man versus zone is ambiguous for Cover-6, Bracket, Red Zone, and Goal Line, so we report no such comparison. Our work differs in using supervised learning on expert PFF labels, a 12-class target, and one static pre-snap snapshot per play.
+
+Our models come from three families. A Random Forest \citep{breiman2001random} is our main model, and we compare it with gradient boosting \citep{friedman2001greedy} and with multinomial logistic regression as a simple trained baseline. All are implemented in scikit-learn \citep{pedregosa2011scikit}. We discuss XGBoost \citep{chen2016xgboost} in Section~\ref{sec:implementation}. Because the classes are heavily imbalanced, we also draw on the imbalanced-learning literature \citep{he2009learning} for our choice of metric and class weights.
+
+Nothing we read after the progress report changed our direction. It did reinforce one design choice: the studies that reach high accuracy use motion or post-snap information, so we treat our single-snapshot results as an estimate of what is knowable at the line of scrimmage, not as a competitor to those systems.
+
+\section{Dataset}
+
+We use the Big Data Bowl regional-event release \citep{bigdatabowl2021regional}: 8,557 plays from 122 games in weeks 1--8 of the 2021 season. Player tracking comes from NFL Next Gen Stats (10 samples per second) and coverage labels from Pro Football Focus (PFF). We did not annotate any data ourselves. For each play we keep the last complete frame strictly before \texttt{ball\_snap}, with 11 distinct players per team and valid coordinates. This leaves 8,522 labeled plays; 35 failed these checks. Tracking, plays, and labels are joined on \texttt{(gameId, playId)}, because \texttt{playId} repeats across games. Our cleaned table has 8,515 plays, because seven more plays failed context or personnel validation.
+
+The label is PFF's coverage scheme, with 12 classes. The classes are imbalanced (Table~\ref{tab:classes}): Cover-3 is the majority, while Bracket, Prevent, Goal Line, and Miscellaneous together have only 111 plays. The dataset itself did not change after the progress report. We did not find it too easy or too hard, and we did not augment it or change the source. The one addition is the player table from the same release, from which we kept only each player's identifier and official position. We use it for the role features in Section~\ref{sec:features}.
+
+A coverage is the plan the defense uses to guard the receivers once the ball is snapped. In man coverage each defender follows an assigned receiver, and in zone coverage each defender guards an area of the field. The number in Cover-0, Cover-1, Cover-2, and Cover-3 is roughly how many defenders play deep, and Quarters (also called Cover-4) has four. Cover-0 is man coverage with no deep safety, and Cover-1 is man coverage with one deep safety. 2-Man is man coverage underneath with two deep safeties. Cover-2 is zone with two deep safeties, Cover-3 is zone with three deep defenders, and Quarters is zone with four. Cover-6 is a hybrid that plays quarters on one side of the field and a half-field zone on the other. Red Zone is PFF's label for coverage played near the end zone. We call the alignment a defense shows before the snap its shell, and the line of scrimmage is the line where the ball is placed. The four rare classes (Bracket, Prevent, Goal Line, and Miscellaneous) are PFF's remaining labels.
+
+\begin{table}[t]
+  \centering
+  \small
+  \begin{tabular}{lrrr}
+    \hline
+    \textbf{Class} & \textbf{Dev.} & \textbf{Test} & \textbf{Test \%} \\
+    \hline
+    Cover-3       & 2,212 & 443 & 33.7 \\
+    Cover-1       & 1,670 & 333 & 25.3 \\
+    Cover-2       & 947   & 131 & 10.0 \\
+    Quarters      & 881   & 143 & 10.9 \\
+    Cover-6       & 680   & 121 & 9.2 \\
+    Red Zone      & 329   & 47  & 3.6 \\
+    Cover-0       & 230   & 40  & 3.0 \\
+    2-Man         & 162   & 35  & 2.7 \\
+    Bracket       & 38    & 8   & 0.6 \\
+    Prevent       & 24    & 8   & 0.6 \\
+    Goal Line     & 19    & 6   & 0.5 \\
+    Misc.         & 8     & 0   & 0.0 \\
+    \hline
+    Total         & 7,200 & 1,315 & \\
+    \hline
+  \end{tabular}
+  \caption{\label{tab:classes}PFF coverage classes in the 103 development games and the 19 test games.}
+\end{table}
+
+\section{Features}
+\label{sec:features}
+
+Each play is one row of tabular features. The game context and personnel features come from the play data with light cleaning, such as converting the clock to seconds and computing yards to goal. The alignment and role features are engineered by us from the raw tracking data, which gives only player coordinates, speed, and orientation. We organize the inputs into four groups so that we can vary them in experiments:
+\begin{itemize}
+  \item \textbf{Context (9):} quarter, game clock in seconds, absolute score gap, down, yards to first down, yards to goal, offensive formation, and the two team names. These describe the situation, which shapes the call: a long third down invites different coverage than a goal-line snap.
+  \item \textbf{Personnel (8):} counts of offensive linemen, receivers, running backs, tight ends, defensive linemen, linebackers, defensive backs, and defenders in the box, parsed from the PFF personnel strings. Personnel limits which coverages are possible.
+  \item \textbf{Alignment (37):} geometry of the last pre-snap frame. Depth is measured from the line of scrimmage, and leftward plays are rotated so the offense always attacks the same way. Features include the depths of the two deepest defenders and the lateral spacing between them, counts of defenders beyond 5, 10, and 15 yards, offensive width, counts of players left and right of the formation center, each wide offensive player's distance to the nearest defender, and all 11 defenders' depth and lateral coordinates ordered deepest first. We added them because coverages are defined by where defenders stand, and because the progress report showed that context and personnel alone are weak.
+  \item \textbf{Roles (16):} the tracking data has no position column, so the alignment features cannot tell a safety from a cornerback. We join the official position from the player table, group positions into cornerback, safety, and linebacker, and compute role-specific features on the same axes: role counts, the depths and lateral positions of the two deepest safeties and their spacing, the number of safeties beyond 10 yards, the mean, minimum, and maximum cornerback depth, the lateral spread of the cornerbacks, their mean distance to the nearest offensive player, and the mean depth and lateral spread of the linebackers. A role with no player on the field gets 0.0. Every defender in our plays had a listed position, but 86 are listed only as DB, and we leave them out of the role groups. The role features are computed from the same coordinates as the alignment features, and those that report a single defender's depth or position repeat a value already among the sorted defender columns. What they add is which defender is which.
+\end{itemize}
+Each group is there for a football reason. The standard coverages differ in how many defenders play deep: Cover-0 has none, Cover-1 has one deep safety, Cover-2 has two, Cover-3 has three, and Quarters has four, with Cover-6 splitting the field between a half and a quarters side. The depths of the deepest defenders, the counts beyond 10 and 15 yards, and the lateral spacing of the deep pair therefore describe the shell that a coverage is typically played from. The distance from each wide receiver to the nearest defender measures the cushion, which tends to differ between press man and off-coverage zone. Sorting the 11 defenders by depth makes the representation independent of the arbitrary order in which players appear in the data. Context matters because the situation changes what a defense wants: yards to goal compresses the field near the end zone, and down, distance, clock, and score gap can push a defense toward a prevent shell or toward pressure. Personnel counts, for instance more defensive backs on the field, signal what the defense expects the offense to do. Roles add what geometry alone cannot, which is whether the two deepest defenders are safeties or cornerbacks.
+
+We perform feature engineering but no automatic feature selection: each model receives every feature in the groups it is given, and only \texttt{game\_id} is excluded. Instead of selecting features, we vary the groups and report ablations (Section~\ref{sec:implementation}). Categorical columns are one-hot encoded, with the encoder fitted on training data only. We did not augment the data.
+
+\section{Implementation}
+\label{sec:implementation}
+
+We trained four models. All use the same preprocessing and, except for the baseline, balanced class weights, which scale a sample's loss by $n/(K\,n_c)$, where $n$ is the number of training plays, $K$ the number of classes, and $n_c$ the number of plays in the sample's class. This follows the standard remedy for imbalanced classes \citep{he2009learning}.
+
+\textbf{Majority baseline.} It predicts the most frequent training class. It has no loss function.
+
+\textbf{Logistic regression.} A multinomial logistic regression is our simple trained baseline. It minimizes the cross-entropy loss with an L2 penalty and is optimized with L-BFGS (up to 2,000 iterations). Numeric features are standardized and categorical features one-hot encoded.
+
+\textbf{Random Forest.} Our main model has 300 trees, a depth limit of 20, and $\log_2$ of the features considered per split. A Random Forest has no single global loss function. Each tree is grown greedily on a bootstrap sample by choosing the split that minimizes Gini impurity, and the class weights increase the cost of errors on rare classes. We chose these settings with a staged search of 41 configurations plus seed-confirmation runs (47 fits in total), evaluated on a single validation split. The search ran before the alignment features were added, and we reused its settings afterward. Re-running it on the final features gives top configurations that tie with ours at about 0.44 macro-F1 on that split, so we kept the original settings.
+
+Re-running the search on the final features shows which choices matter. Its first stage was a grid of 36 forests (100 trees, $\sqrt{}$ features per split) over three class-weight settings (none, balanced, and balanced per tree), three depth limits (unlimited, 10, and 20), and four minimum leaf sizes (1, 3, 5, and 10). Class weighting made the largest difference: the best unweighted forest reached 0.409 validation macro-F1, against 0.447 for the best balanced forest and 0.451 for the best per-tree balanced forest, and unweighted forests with a leaf size of 10 fell as low as 0.270. Among the weighted forests, a depth limit of 20 with small leaves did best, as in the earlier search that gave our settings. The later stages did not improve on it: changing the features per split (0.430 to 0.434) or the tree count to 300 or 500 (0.426 to 0.432) scored lower than the stage-one best. The best configuration also scored lower at two other seeds (0.439 and 0.437), so its 0.451 partly reflects the seed, and averaged over three seeds it is 0.442. Differences of a few hundredths in this search are therefore close to noise, which is why we did not chase the last tenth of a point.
+
+\textbf{Gradient boosting.} We use scikit-learn's histogram-based gradient boosting, which builds trees stage by stage in the framework of \citet{friedman2001greedy}. It minimizes the multiclass log-loss, and at each of 200 iterations it fits one small tree per class (at most 15 leaves) to the gradient and curvature of that loss, with a learning rate of 0.05. These settings are reasonable defaults and were not tuned, so the comparison with the tuned Random Forest slightly favors the forest. We did not run XGBoost \citep{chen2016xgboost}. It implements the same boosting framework, and scikit-learn's version needs no extra dependency. We therefore expect, but have not verified, that XGBoost would behave similarly.
+
+\subsection{Model comparison and ablations}
+
+Table~\ref{tab:results} compares the models on grouped 5-fold cross-validation and on the held-out test games (the evaluation is described in Section~\ref{sec:evaluation}). Every trained model beats the majority baseline by a wide margin. Both tree ensembles also beat logistic regression: the Random Forest gains 0.034 macro-F1 in cross-validation and 0.063 on the test games. The two ensembles are close. They tie in cross-validated macro-F1 (0.431 and 0.432), well inside the fold-to-fold spread of about 0.03. Gradient boosting has the higher cross-validated accuracy (0.549 versus 0.513), and it is ahead on test macro-F1 (0.504 versus 0.485), though both models reach the same test accuracy. We selected gradient boosting as the final model from the cross-validation results before scoring the test games, but we regard the two ensembles as comparable. If we had to explain why a model that is more flexible than logistic regression gains so little, our reading is that the limit is the information in one snapshot more than the model class, because three very different models land within 0.04 cross-validated macro-F1 of each other (0.397 to 0.432). On the test games the spread is wider, 0.422 to 0.504.
+
+\begin{table}[t]
+  \centering
+  \small
+  \begin{tabular}{lrrrr}
+    \hline
+    & \multicolumn{2}{c}{\textbf{CV}} & \multicolumn{2}{c}{\textbf{Test}} \\
+    \textbf{Model} & \textbf{Acc.} & \textbf{F1} & \textbf{Acc.} & \textbf{F1} \\
+    \hline
+    Majority baseline   & 0.308 & 0.039 & 0.337 & 0.046 \\
+    Logistic regression & 0.466 & 0.397 & 0.468 & 0.422 \\
+    Random Forest       & 0.513 & 0.431 & 0.531 & 0.485 \\
+    Gradient boosting   & \textbf{0.549} & \textbf{0.432} & 0.531 & \textbf{0.504} \\
+    \hline
+  \end{tabular}
+  \caption{\label{tab:results}Accuracy and macro-F1 for each model: mean over the five cross-validation folds (CV) and on the 19 test games. Fold standard deviations of macro-F1 are 0.026 to 0.028 for the trained models.}
+\end{table}
+
+To see which features matter, we ran feature-group ablations with the Random Forest on the same folds (Table~\ref{tab:ablation}), using the four groups of Section~\ref{sec:features}. The two geometry groups carry most of the signal: alignment alone reaches 0.399 macro-F1 and roles alone 0.374, against 0.271 for context alone and 0.172 for personnel alone. Personnel alone has an accuracy of 0.141, below the majority baseline, because balanced class weights trade accuracy for rare classes. Removing a group costs little when another group overlaps it. Taking out alignment lowers macro-F1 from 0.433 to only 0.425, and leaves accuracy unchanged (0.523 versus 0.522). Taking out roles lowers macro-F1 from 0.433 to 0.431. This suggests that the two groups largely duplicate each other: the role features are derived from the same coordinates and largely restate the alignment features, adding mainly which defender is a safety or a cornerback. The groups with no counterpart cost more: removing context lowers macro-F1 to 0.411 and removing personnel to 0.422. Differences of this size are close to the fold spread (0.014 to 0.027), so we read the table as a ranking and not as precise effects.
+
+\begin{table}[t]
+  \centering
+  \small
+  \begin{tabular}{lrr}
+    \hline
+    \textbf{Features (Random Forest)} & \textbf{Acc.} & \textbf{F1} \\
+    \hline
+    All four groups      & 0.522 & 0.433 \\
+    Context only         & 0.323 & 0.271 \\
+    Personnel only       & 0.141 & 0.172 \\
+    Alignment only       & 0.478 & 0.399 \\
+    Roles only           & 0.490 & 0.374 \\
+    Without context      & 0.505 & 0.411 \\
+    Without personnel    & 0.514 & 0.422 \\
+    Without alignment    & 0.523 & 0.425 \\
+    Without roles        & 0.513 & 0.431 \\
+    \hline
+  \end{tabular}
+  \caption{\label{tab:ablation}Cross-validated feature-group ablations (macro-F1 standard deviation 0.008 to 0.027). Without roles is the three-group feature set of the final model.}
+\end{table}
+
+\subsection{Player roles and rare classes}
+
+The role features are the fourth group in Table~\ref{tab:ablation}. With all four groups the Random Forest scores 0.522 accuracy and 0.433 macro-F1, against 0.513 and 0.431 without roles. For gradient boosting the figures are 0.558 and 0.444 with roles, against 0.549 and 0.432 without. Roles help more when they are added to the alignment features alone, which raises accuracy by 0.017 for the Random Forest and by 0.016 for gradient boosting, than when they are added to the full feature set, which is what the overlap between the two geometry groups would predict. The largest macro-F1 gain, 0.012 for gradient boosting, is about half a fold standard deviation (0.024 to 0.028), so the cross-validated evidence for roles is weak. We also scored gradient boosting with roles on the test games (Table~\ref{tab:perclass}): accuracy rises from 0.531 to 0.563 while macro-F1 is unchanged (0.504 versus 0.502). This is the second time we scored the test games; the model and feature set were fixed from cross-validation before either test run, and we report both results whatever they showed.
+
+We also tested the rare classes that the TA asked us about. Bracket, Prevent, Goal Line, and Miscellaneous have 111 plays in total. We compared a Random Forest that keeps them against one trained without those plays, scoring both on the same validation plays, those from the eight common classes. Dropping them raises macro-F1 over the common classes from 0.472 to 0.485. This is about one standard deviation of the fold scores in that comparison (0.015), so it is suggestive and not conclusive. We kept all 12 classes in the final model: the model predicts Prevent and Goal Line well on the test games (F1 0.88 and 0.80), and dropping them would mean the system could never output those coverages.
+
+\section{Evaluation}
+\label{sec:evaluation}
+
+We split by game so that no game appears in more than one partition. Games are split into 85 training, 18 validation, and 19 test games (70/15/15, seed 42), which gives 5,921, 1,279, and 1,315 plays. The 19 test games were held out and used only for the final scores. Table~\ref{tab:classes} gives the label distribution of the 103 development games (training and validation together) and of the test games. The distributions are similar, with Cover-3 at 30.7\% of development plays and 33.7\% of test plays, so the majority baseline scores 0.308 accuracy in cross-validation and 0.337 on test. The test games contain no Miscellaneous plays, so test macro-F1 averages over 11 classes while cross-validated macro-F1 averages over 12. This is one reason the test scores are higher than the cross-validated ones. The other is that 19 games is a small sample.
+
+We split by game and not by play because plays within a game share opponents, weather, officiating, and game plan, and a random split by play would put near-duplicates of the same situation on both sides of the split, which would let the model score well by recognizing the game and not the coverage. Splitting by game measures how the model does on games it has never seen. One consequence is that all 23 teams in the test games also appear in the development games, so the model can learn team tendencies from the team-name inputs; our results measure new games from known teams, not new teams.
+
+The progress report used one validation split of 18 games, and we found that too noisy to select models. Repeating the search settings at three seeds had a standard deviation of about 0.006 in macro-F1, which measures model randomness and not variation across new games. We therefore moved model selection to grouped 5-fold cross-validation by game over the 103 development games, using \texttt{GroupKFold} with shuffling (seed 42). Each fold holds out 20 or 21 games (1,386 to 1,479 plays) and all models see identical folds. The original validation split fits inside this range: the Random Forest scored 0.442 macro-F1 on it, against 0.431 $\pm$ 0.027 across folds. Cross-validation uses only the development games, so the test games never influenced a choice of features, model, or hyperparameters.
+
+Our primary metric is macro-averaged F1: for each class we compute $F_1 = 2PR/(P+R)$ from its precision $P$ and recall $R$, and we average over the classes. Because it weights all classes equally, it penalizes a model that ignores rare coverages \citep{he2009learning}. A majority-class model scores 0.039 macro-F1 even though its accuracy is 0.308. We also report accuracy, per-class precision and recall, and normalized confusion matrices. The progress-report metrics remained adequate, with two caveats. First, macro-F1 is unstable for tiny classes: Goal Line has six test plays, so one play changes its F1 by about 0.2, and one play moved the with-roles result below the without-roles result in macro-F1 even though accuracy rose by 3.2 points. Second, a fold in which a rare class is absent from the labels can still lower the average if the model predicts it, so we read differences below about 0.03 as noise.
+
+\begin{table*}[t]
+  \centering
+  \small
+  \begin{tabular}{lrrrrr}
+    \hline
+    \textbf{Class} & \textbf{P} & \textbf{R} & \textbf{F1} & \textbf{n} & \textbf{F1 with roles} \\
+    \hline
+    2-Man     & 0.35 & 0.31 & 0.33 & 35  & 0.31 \\
+    Bracket   & 0.00 & 0.00 & 0.00 & 8   & 0.00 \\
+    Cover-0   & 0.44 & 0.60 & 0.51 & 40  & 0.49 \\
+    Cover-1   & 0.63 & 0.56 & 0.59 & 333 & 0.61 \\
+    Cover-2   & 0.43 & 0.44 & 0.44 & 131 & 0.46 \\
+    Cover-3   & 0.64 & 0.59 & 0.62 & 443 & 0.66 \\
+    Cover-6   & 0.31 & 0.38 & 0.34 & 121 & 0.38 \\
+    Goal Line & 1.00 & 0.67 & 0.80 & 6   & 0.60 \\
+    Prevent   & 0.88 & 0.88 & 0.88 & 8   & 0.89 \\
+    Quarters  & 0.39 & 0.43 & 0.41 & 143 & 0.46 \\
+    Red Zone  & 0.54 & 0.79 & 0.64 & 47  & 0.64 \\
+    \hline
+    Macro avg & 0.51 & 0.51 & 0.50 & 1315 & 0.50 \\
+    \hline
+  \end{tabular}
+  \caption{\label{tab:perclass}Per-class test results for the final model, gradient boosting without roles (precision, recall, F1, and number of test plays), and the per-class F1 of the same model with role features.}
+\end{table*}
+
+\section{Progress}
+
+Our progress report set out six next steps. We followed through on most of them, and the plan changed in three places.
+
+\begin{itemize}
+  \item \textbf{Cross-validation: done.} We replaced the single 18-game validation split with grouped 5-fold cross-validation over the 103 development games and kept the 19 test games untouched until the final scoring. We then scored the test games once for the four models, and a second time for the with-roles variant.
+  \item \textbf{Compare with boosting: done, with a change.} We compared the Random Forest with gradient boosting and logistic regression under identical folds and features. We used scikit-learn's histogram gradient boosting and not XGBoost, to avoid an extra dependency, and we did not tune it.
+  \item \textbf{Player roles: done, and the result was weaker than we hoped.} In the progress report we planned to add roles to replace our position-free geometry. Adding them raised accuracy by one to three points but did not change macro-F1 reliably, and we cannot tell whether the accuracy gain is an effect or noise.
+  \item \textbf{Rare classes: done, and the plan changed.} We planned to decide whether to drop them from cross-validated results. We found a gain of about one standard deviation from dropping them, which is not conclusive, and we kept all 12 classes. We did not merge them, following the TA's concern that merged classes could contradict each other.
+  \item \textbf{Per-class optimization: not done.} We report per-class results throughout, but we did not tune class weights or decision thresholds per class. The first step would be per-class thresholds on out-of-fold probabilities.
+  \item \textbf{Team names and signed score gap: not done.} We did not test removing team names or replacing the absolute score gap with a signed differential.
+\end{itemize}
+We also planned to re-tune the Random Forest inside cross-validation, and did not. Time went into the comparison and the error analysis, which the assignment weights more heavily. The result is that the Random Forest settings are the ones from the earlier search, and the boosting settings are untuned.
+
+\section{Error Analysis}
+
+We examined the final model's errors on the 19 test games with per-class scores, a normalized confusion matrix, the most frequent confusions, feature importances, and the most confident mistakes.
+
+\textbf{What the model is good at.} Prevent (F1 0.88), Goal Line (0.80), Red Zone (0.64), and Cover-3 (0.62) are the best-recognized classes, and Cover-1 follows at 0.59. Red Zone and Goal Line are largely situational: the field position gives them away. For every class except Bracket, the diagonal of the confusion matrix is the largest entry in its row (Figure~\ref{fig:confusion}).
+
+\textbf{What it is bad at.} Bracket is never predicted correctly (0 of 8) and is most often called Cover-1 (50\%). 2-Man (F1 0.33) is also hard, and is called Cover-1 29\% of the time. Both are rare, and the model mistakes both for Cover-1, the single-high man coverage. Cover-6 (0.34) and Quarters (0.41) are the weakest of the large classes.
+
+\textbf{Patterns in the errors.} The errors are mostly between coverages with similar pre-snap shells. The six largest confusions are Cover-3 predicted as Cover-1 (63 plays), Cover-1 as Cover-3 (60), Cover-3 as Quarters (44), Quarters as Cover-3 (33), and Cover-3 as Cover-2 and Quarters as Cover-6 (31 each). The shares inside each class are larger for the smaller ones: 23\% of Quarters plays are called Cover-3 and 22\% Cover-6, 22\% of Cover-2 plays are called Cover-3, and 21\% of Cover-6 plays are called Quarters. Coverages such as Cover-3, Quarters, and Cover-6 can start from similar alignments and differ in how the defenders rotate after the snap, and our features see only the moment before it. This agrees with the premise of the problem: defenses disguise coverage, and the label is the coverage that was played. We cannot test that explanation with our data, but it fits the pattern, and it fits the ablations, where extra pre-snap features helped little once the alignment was in.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.62\textwidth]{confusion_matrix_test.png}
+  \caption{\label{fig:confusion}Normalized confusion matrix of the final model on the test games (each row sums to 1). Rows are true coverages and columns are predictions. Miscellaneous does not appear because the test games contain none.}
+\end{figure*}
+
+\textbf{Why the model predicts what it does.} Gradient boosting in scikit-learn has no built-in feature importances, so we report the Random Forest's impurity-based importances as an indication of what the models use. The top twelve inputs are yards to goal plus eleven alignment features: nine are defender depths or counts of deep defenders, and two are the widths of the defense and offense. Yards to goal ranks first (0.044), but only just ahead of the deepest defender's depth (0.042), so the order within the list is not meaningful. The list is, however, dominated by depth, which agrees with the confusion pattern above. Impurity importances favor features with many distinct values, so we treat them as indicative.
+
+\textbf{Confident mistakes.} The eight most confident wrong predictions (probability at least 0.97) show a different failure from the shell confusions. Five of the eight are plays within 11 yards of the goal line (three Cover-1, one Cover-3, and one Cover-0) that the model calls Red Zone, and two are Red Zone plays that it calls Cover-0 or Cover-1. Near the goal line the label can be either the underlying coverage or Red Zone, and the model relies on field position, so it picks Red Zone with high confidence on plays that were labeled with a coverage. One Cover-1 play at 31 yards to goal, with its deepest defender only 2.25 yards from the line, was called Cover-0 with the same confidence: a defense with nobody deep resembles Cover-0, which has no deep safety, yet PFF labeled this play Cover-1. These errors suggest that the model leans on the cleanest cues, field position and the depth of the deepest defender, and is overconfident when they point the wrong way.
+
+\textbf{When the model can be trusted.} Accuracy rises with the model's confidence (Table~\ref{tab:confidence}). The 216 plays where the top probability is at most 0.4, about one play in six, are right 24.5\% of the time, while the 301 plays above 0.8, about 23\% of the test set, are right about 81\% of the time. Accuracy sits near the bottom of each bin's range from 0.4 to 0.9 and below the range above 0.9 (0.818), so the probabilities are overconfident: nearly one in five of the most confident predictions is wrong, which matches the confident mistakes above. The confidence is therefore a useful ranking of which predictions to trust, but not a calibrated probability.
+
+\begin{table}[t]
+  \centering
+  \small
+  \begin{tabular}{lrr}
+    \hline
+    \textbf{Top probability} & \textbf{Plays} & \textbf{Accuracy} \\
+    \hline
+    0.0 to 0.4 & 216 & 0.245 \\
+    0.4 to 0.6 & 447 & 0.418 \\
+    0.6 to 0.8 & 351 & 0.607 \\
+    0.8 to 0.9 & 142 & 0.810 \\
+    0.9 to 1.0 & 159 & 0.818 \\
+    \hline
+  \end{tabular}
+  \caption{\label{tab:confidence}Test accuracy of the final model by the probability it assigns to its prediction.}
+\end{table}
+
+The situation of the play explains little of the error. Accuracy is nearly flat across field position (0.553 within 10 yards of the goal line, 0.546 from 11 to 20, 0.522 from 21 to 50, and 0.530 beyond 50) and across downs (0.517 to 0.562 for downs 1 to 4), even though yards to goal is the Random Forest's top-ranked feature. The geometry matters more: accuracy depends on how many defenders are deep. With one defender beyond 10 yards, the largest group at 736 plays, accuracy is 0.572; with two beyond 10 yards (413 plays) it is 0.465, about 11 points lower, and with none (132 plays) it is 0.500. Two deep defenders is the typical look of the two-high coverages, Cover-2, Quarters, and Cover-6, which have the lowest F1 among the large classes, so this fits the confusion pattern above; we read it as a likely explanation and did not test it. Groups with three or more deep defenders have at most 19 plays each, too few to read.
+
+\textbf{Comparison between models.} Gradient boosting and the Random Forest reach similar macro-F1, and the with-roles variant moves individual classes in both directions. Its F1 is higher for Cover-3 (0.62 to 0.66), Cover-6 (0.34 to 0.38), Quarters (0.41 to 0.46), Cover-2 (0.44 to 0.46), and Cover-1 (0.59 to 0.61). These are single test-set numbers on 19 games, and the cross-validated evidence for roles is weak, so we do not read them as an effect of the role features; if there is one, it would be plausible for the coverages that depend on where the safeties line up, but we did not test that. They lower Goal Line (0.80 to 0.60), where one play out of six decides the score, and slightly lower 2-Man and Cover-0.
+
+\textbf{What we would try next.} The errors point to four changes, in order of expected value. First, add information about motion before the snap, since the related work shows that motion separates coverages that look alike at rest \citep{michels2026integrating}; our snapshot discards it. Second, tune per-class decision thresholds on out-of-fold probabilities, to trade the confident, wrong Red Zone predictions against recall on Cover-2 and Quarters. Third, remove the team names and replace the absolute score gap with a signed differential, which we planned but did not test. Fourth, gather more games, since 19 test games and six Goal Line plays cannot resolve differences smaller than about 0.03 macro-F1.
+
+\textbf{Limitations.} Our results come with several limits. The model sees one snapshot per play, with no motion before the snap and nothing after it, so coverages that differ only in post-snap rotation are hard to separate. The data is 122 games from the first eight weeks of one season, and the test set is only 19 games; fold-to-fold spread in macro-F1 is about 0.03, and the smallest classes (Goal Line with six test plays, Miscellaneous with none) cannot be scored reliably. The labels are PFF's judgment of the coverage that was played, and we have no estimate of their noise. The model comparison is not fully even: the Random Forest settings were tuned, on earlier features, while the gradient boosting and logistic regression settings were not, and we did not run XGBoost. Role features rely on each player's official position, which may differ from the role he played on a given snap, and defenders listed only as DB (86) are left out of the role groups. Finally, we scored the test games twice, which we disclose above, and we did not test whether the results carry over to other seasons.
+
+\section{Conclusion}
+
+From one pre-snap snapshot per play, our final model, gradient boosting, predicts PFF's 12 coverage classes with 0.531 accuracy and 0.504 macro-F1 on 19 held-out games, against 0.337 and 0.046 for the majority baseline and 0.468 and 0.422 for logistic regression. The geometry carries most of the signal: alignment features alone reach 0.399 cross-validated macro-F1 and role-based geometry alone 0.374, against 0.271 for the game context and 0.172 for the personnel counts. The macro-F1 differences between gradient boosting and the Random Forest, with and without player roles, and with and without the rare classes were each within about one fold standard deviation, so we regard those comparisons as inconclusive. The errors are mostly between coverages that share a pre-snap look, such as Cover-3, Cover-1, Quarters, and Cover-6, which suggests that the limit is the information in one snapshot.
+
+One caution applies to the headline number. Macro-F1 weights every class equally, and our best-scored classes are small and partly situational: Prevent, Goal Line, and Red Zone. On the large scheme classes the F1 scores range from 0.34 to 0.62, so the model's skill at telling schemes apart is lower than 0.50 suggests. The most promising next step is to add the motion of the players before the snap.
+
+\section*{Team Contributions}
+
+Zayed Umer collected and audited the regional dataset. Justin Kwinecki built the cleaning pipeline, the alignment features, and the Random Forest training and benchmarks. William Pol wrote this report and ran the gradient boosting comparison, the feature ablations, and the player-role features. All three of us verified each other's models and code.
+
+\bibliography{custom}
+
+\end{document}
