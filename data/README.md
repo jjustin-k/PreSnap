@@ -8,6 +8,7 @@ Source: [NFL Big Data Bowl regional-event release](https://github.com/ThompsonJa
 
 - `tracking.csv`: one complete snapshot per included play, containing all 22 players. Select defenders with `isDefense == 1`; retain offensive positions for alignment features. Coordinates and directions are source values, without field normalization.
 - `plays.csv`: pre-snap game context and alignment fields. Join using `gameId` and `playId`.
+- `player_positions.csv`: `nflId` and `officialPosition` for each player, copied from the source `players.csv` (names and birth dates dropped). Join using `nflId` to get roles such as CB, FS, SS, and OLB.
 - `labels.csv`: `pff_passCoverage` and `pff_passCoverageType` targets, kept separate from predictors.
 - `excluded_plays.csv`: omitted play IDs and exclusion reasons.
 - `summary.json`: retained counts, class distribution, source revision, and output CSV hashes.
